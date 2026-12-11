@@ -18,6 +18,7 @@ import { calculateIndonesiaESG } from '../data/esgIndonesia';
 import {
   SAMPLE_MEAL_PHOTOS,
   analyzeImageOnDevice,
+  analyzeImageWithFirebaseAI,
   analyzeImageWithGemini,
 } from '../utils/aiFoodAnalyzer';
 
@@ -32,7 +33,7 @@ export default function FoodPhotoScanner({ catalog, lang, onSaveMeal, onAuditDis
   const videoRef = useRef(null);
   const streamRef = useRef(null);
 
-  const [engine, setEngine] = useState('local'); // 'local' | 'gemini'
+  const [engine, setEngine] = useState('local'); // 'local' | 'firebase-ai' | 'gemini'
   const [geminiKey, setGeminiKey] = useState(() => {
     try {
       return sessionStorage.getItem('nutrio_gemini_key') || '';
@@ -56,6 +57,7 @@ export default function FoodPhotoScanner({ catalog, lang, onSaveMeal, onAuditDis
   useEffect(() => {
     try {
       if (geminiKey) sessionStorage.setItem('nutrio_gemini_key', geminiKey);
+      else sessionStorage.removeItem('nutrio_gemini_key');
     } catch {
       // ignore
     }
@@ -79,10 +81,22 @@ export default function FoodPhotoScanner({ catalog, lang, onSaveMeal, onAuditDis
     setPortion(1);
 
     try {
-      const result =
-        engine === 'gemini' && geminiKey.trim()
-          ? await analyzeImageWithGemini(dataUrl, mimeType, geminiKey, userHint, catalog, lang)
-          : await analyzeImageOnDevice(dataUrl, fileName, userHint, catalog, lang, sampleId);
+      let result;
+      if (engine === 'firebase-ai') {
+        result = await analyzeImageWithFirebaseAI(dataUrl, mimeType, userHint, catalog, lang, sampleId);
+      } else if (engine === 'gemini' && geminiKey.trim()) {
+        result = await analyzeImageWithGemini(
+          dataUrl,
+          mimeType,
+          geminiKey,
+          userHint,
+          catalog,
+          lang,
+          sampleId
+        );
+      } else {
+        result = await analyzeImageOnDevice(dataUrl, fileName, userHint, catalog, lang, sampleId);
+      }
 
       setScanResult(result);
       setChosenDish(result.primaryDish);
@@ -197,13 +211,20 @@ export default function FoodPhotoScanner({ catalog, lang, onSaveMeal, onAuditDis
             <h2 id="scanner-heading" className="m-title-md">{ui.title}</h2>
             <p className="m-muted">{ui.desc}</p>
           </div>
-          <div className="seg-mini" role="group" aria-label="AI Engine">
+          <div className="seg-mini" style={{ flexWrap: 'wrap', maxWidth: '100%' }} role="group" aria-label="AI Engine">
             <button
               type="button"
               className={engine === 'local' ? 'active' : ''}
               onClick={() => setEngine('local')}
             >
               {ui.engineLocal}
+            </button>
+            <button
+              type="button"
+              className={engine === 'firebase-ai' ? 'active' : ''}
+              onClick={() => setEngine('firebase-ai')}
+            >
+              {ui.engineFirebaseAI}
             </button>
             <button
               type="button"
@@ -291,6 +312,12 @@ export default function FoodPhotoScanner({ catalog, lang, onSaveMeal, onAuditDis
           />
         </label>
 
+        {engine === 'firebase-ai' && (
+          <div className="gemini-key-box">
+            <small className="m-muted">{ui.firebaseAiNote}</small>
+          </div>
+        )}
+
         {/* Collapsible Gemini Key Drawer */}
         {engine === 'gemini' && (
           <div className="gemini-key-box">
@@ -342,8 +369,14 @@ export default function FoodPhotoScanner({ catalog, lang, onSaveMeal, onAuditDis
       {!isScanning && chosenDish && analysisOutput && scanResult && (
         <section className="m-card" aria-live="polite" aria-labelledby="scan-result-title">
           {scanResult.fallbackReason && (
-            <p className="m-toast warn" style={{ marginTop: 0, marginBottom: '0.65rem' }}>
-              {ui.fallbackNotice} {scanResult.fallbackReason}
+            <p
+              className="m-toast warn"
+              style={{ marginTop: 0, marginBottom: '0.65rem', overflowWrap: 'anywhere', minWidth: 0 }}
+            >
+              {ui.fallbackNotice}{' '}
+              {String(scanResult.fallbackReason).length > 160
+                ? `${String(scanResult.fallbackReason).slice(0, 160)}...`
+                : scanResult.fallbackReason}
             </p>
           )}
 

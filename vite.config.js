@@ -10,6 +10,8 @@ export default defineConfig({
         manualChunks(id) {
           if (id.includes('/node_modules/@firebase/firestore/')) return 'firebase-firestore';
           if (id.includes('/node_modules/@firebase/auth/')) return 'firebase-auth';
+          if (id.includes('/node_modules/@firebase/ai/')) return 'firebase-ai';
+          if (id.includes('/node_modules/@firebase/app-check/')) return 'firebase-appcheck';
           if (id.includes('/node_modules/@firebase/')) return 'firebase-core';
         },
       },

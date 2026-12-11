@@ -270,40 +270,256 @@ export async function analyzeImageOnDevice(
   };
 }
 
+async function ensureRasterBase64(imageDataUrl, mimeType = 'image/jpeg') {
+  const isSvg =
+    mimeType === 'image/svg+xml' || String(imageDataUrl || '').startsWith('data:image/svg+xml');
+  if (isSvg && typeof document !== 'undefined') {
+    const img = await loadImageElement(imageDataUrl);
+    const canvas = document.createElement('canvas');
+    canvas.width = 384;
+    canvas.height = 384;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#faf9f5';
+    ctx.fillRect(0, 0, 384, 384);
+    ctx.drawImage(img, 0, 0, 384, 384);
+    const pngUrl = canvas.toDataURL('image/png');
+    return {
+      base64Data: pngUrl.split(',')[1] || '',
+      mimeType: 'image/png',
+    };
+  }
+  const base64Data = imageDataUrl.includes(',') ? imageDataUrl.split(',')[1] : imageDataUrl;
+  const validMime = /^image\/(png|jpeg|webp|gif)$/.test(mimeType) ? mimeType : 'image/png';
+  return { base64Data, mimeType: validMime };
+}
+
+function buildNutritionVisionPrompt(userHint, catalog) {
+  const catalogIndex = catalog.map((d) => `${d.id}: ${d.name} (${d.tkpiCode})`).join('\n');
+  return [
+    'Identify the Indonesian food or beverage in this photo using Kemenkes RI TKPI standards, KMK 301/2026 Nutri Level (GGL), Isi Piringku, and Indonesia ESG (CO2e, water footprint, FLW waste risk).',
+    userHint ? `User hint: "${userHint}".` : '',
+    'Pick the closest catalog ID if it matches one of the 43 TKPI dishes below, otherwise set matchedCatalogId to "custom" and provide full accurate TKPI estimates.',
+    catalogIndex,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function parseJsonPayload(rawText = '') {
+  const cleaned = String(rawText)
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '');
+  return JSON.parse(cleaned);
+}
+
+async function mapParsedAiPayloadToScanResult({
+  engine,
+  parsed,
+  imageDataUrl,
+  userHint,
+  catalog,
+  lang,
+  engineTagId,
+  engineTagEn,
+}) {
+  const catalogMatch = catalog.find((item) => item.id === parsed.matchedCatalogId);
+  const isEn = lang === 'en';
+  const primaryDish = catalogMatch || {
+    id: `ai-custom-${Date.now()}`,
+    tkpiCode: 'TKPI-AI',
+    tkpiGroup: 'A',
+    region: 'Indonesia',
+    name: parsed.dishNameId || 'Hidangan Terdeteksi AI',
+    nameEn: parsed.dishNameEn || parsed.dishNameId || 'AI Detected Dish',
+    subtitle: parsed.subtitleId || 'Estimasi otomatis berbasis AI & TKPI',
+    subtitleEn: parsed.subtitleEn || 'AI & TKPI visual estimate',
+    emoji: '🍽️',
+    category: 'AI Scan',
+    basePrice: 16000,
+    basePriceMinor: 16000,
+    currencyCode: 'IDR',
+    priceYear: 2026,
+    servingGrams: Math.round(parsed.estimatedGrams || 300),
+    servingLabel: `1 porsi (${Math.round(parsed.estimatedGrams || 300)} g)`,
+    servingLabelEn: `1 serving (${Math.round(parsed.estimatedGrams || 300)} g)`,
+    caloriesKcal: Math.round(parsed.caloriesKcal || 420),
+    proteinG: Number(parsed.proteinG || 16),
+    carbsG: Number(parsed.carbsG || 52),
+    fatG: Number(parsed.fatG || 12),
+    saturatedFatG: Number(parsed.saturatedFatG || 3.5),
+    fiberG: Number(parsed.fiberG || 5),
+    sugarG: Number(parsed.sugarG || 5),
+    sodiumMg: Math.round(parsed.sodiumMg || 480),
+    calciumMg: Math.round(parsed.calciumMg || 95),
+    ironMg: Number(parsed.ironMg || 2.8),
+    vitaminCMg: Math.round(parsed.vitaminCMg || 16),
+    isiPiringku: { pokok: 34, sayur: 30, lauk: 26, buah: 10 },
+    co2eKg: Number(parsed.co2eKg || 0.65),
+    waterFootprintL: Math.round(parsed.waterFootprintL || 360),
+    flwRiskPct: Math.round(parsed.flwRiskPct || 10),
+    plantProteinRatio: Math.round(parsed.plantProteinRatio || 60),
+    localFarmerPct: Math.round(parsed.localFarmerPct || 90),
+    circularPackagingScore: 78,
+    traceabilityScore: 84,
+    traceabilityTags: [engineTagId, 'Estimasi TKPI'],
+    traceabilityTagsEn: [engineTagEn, 'TKPI Estimate'],
+    recommendation: parsed.tipId || 'Lengkapi dengan setengah piring sayur-buah dan air putih.',
+    recommendationEn: parsed.tipEn || 'Pair with vegetables, fresh fruit, and plain water.',
+  };
+
+  const localFallback = await analyzeImageOnDevice(
+    imageDataUrl,
+    '',
+    userHint,
+    catalog,
+    lang,
+    primaryDish.id
+  );
+  const conf = Math.max(50, Math.min(99, Math.round(parsed.confidence || 92)));
+  return {
+    engine,
+    confidence: conf,
+    detectedCues: isEn
+      ? parsed.cuesEn || localFallback.detectedCues
+      : parsed.cuesId || localFallback.detectedCues,
+    primaryDish,
+    topMatches: [
+      { dish: primaryDish, confidence: conf },
+      ...localFallback.topMatches.filter((m) => m.dish.id !== primaryDish.id).slice(0, 2),
+    ],
+    estimatedGrams: Math.round(parsed.estimatedGrams || primaryDish.servingGrams || 300),
+  };
+}
+
+export async function analyzeImageWithFirebaseAI(
+  imageDataUrl,
+  mimeType = 'image/jpeg',
+  userHint = '',
+  catalog = [],
+  lang = 'id',
+  sampleId = ''
+) {
+  try {
+    const { getFirebaseAIContext } = await import('../firebaseClient.js');
+    const { ai, getGenerativeModel, Schema, defaultModel } = await getFirebaseAIContext();
+    const raster = await ensureRasterBase64(imageDataUrl, mimeType);
+    const prompt = buildNutritionVisionPrompt(userHint, catalog);
+
+    const responseSchema = Schema.object({
+      properties: {
+        matchedCatalogId: Schema.string(),
+        confidence: Schema.number(),
+        dishNameId: Schema.string(),
+        dishNameEn: Schema.string(),
+        subtitleId: Schema.string(),
+        subtitleEn: Schema.string(),
+        estimatedGrams: Schema.number(),
+        caloriesKcal: Schema.number(),
+        proteinG: Schema.number(),
+        carbsG: Schema.number(),
+        fatG: Schema.number(),
+        saturatedFatG: Schema.number(),
+        fiberG: Schema.number(),
+        sugarG: Schema.number(),
+        sodiumMg: Schema.number(),
+        calciumMg: Schema.number(),
+        ironMg: Schema.number(),
+        vitaminCMg: Schema.number(),
+        co2eKg: Schema.number(),
+        waterFootprintL: Schema.number(),
+        flwRiskPct: Schema.number(),
+        plantProteinRatio: Schema.number(),
+        localFarmerPct: Schema.number(),
+        cuesId: Schema.array({ items: Schema.string() }),
+        cuesEn: Schema.array({ items: Schema.string() }),
+        tipId: Schema.string(),
+        tipEn: Schema.string(),
+      },
+      optionalProperties: [
+        'subtitleId',
+        'subtitleEn',
+        'estimatedGrams',
+        'proteinG',
+        'carbsG',
+        'fatG',
+        'saturatedFatG',
+        'fiberG',
+        'sugarG',
+        'sodiumMg',
+        'calciumMg',
+        'ironMg',
+        'vitaminCMg',
+        'co2eKg',
+        'waterFootprintL',
+        'flwRiskPct',
+        'plantProteinRatio',
+        'localFarmerPct',
+        'cuesId',
+        'cuesEn',
+        'tipId',
+        'tipEn',
+      ],
+    });
+
+    const model = getGenerativeModel(ai, {
+      model: defaultModel || 'gemini-4-hydrogen',
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema,
+      },
+    });
+
+    const result = await model.generateContent([
+      prompt,
+      { inlineData: { data: raster.base64Data, mimeType: raster.mimeType } },
+    ]);
+    const parsed = parseJsonPayload(result.response.text());
+
+    return mapParsedAiPayloadToScanResult({
+      engine: 'firebase-ai',
+      parsed,
+      imageDataUrl,
+      userHint,
+      catalog,
+      lang,
+      engineTagId: 'Deteksi Firebase AI Logic',
+      engineTagEn: 'Firebase AI Logic Vision',
+    });
+  } catch (err) {
+    const fallback = await analyzeImageOnDevice(imageDataUrl, '', userHint, catalog, lang, sampleId);
+    return {
+      ...fallback,
+      fallbackReason: err?.message || 'Firebase AI Logic unavailable',
+    };
+  }
+}
+
 export async function analyzeImageWithGemini(
   imageDataUrl,
   mimeType = 'image/jpeg',
   apiKey,
   userHint = '',
   catalog = [],
-  lang = 'id'
+  lang = 'id',
+  sampleId = ''
 ) {
   const cleanKey = (apiKey || '').trim();
   if (!cleanKey) {
-    return analyzeImageOnDevice(imageDataUrl, '', userHint, catalog, lang);
+    return analyzeImageOnDevice(imageDataUrl, '', userHint, catalog, lang, sampleId);
   }
 
   try {
     const { GoogleGenAI } = await import('@google/genai');
     const ai = new GoogleGenAI({ apiKey: cleanKey });
-    const base64Data = imageDataUrl.includes(',') ? imageDataUrl.split(',')[1] : imageDataUrl;
-    const validMime = /^image\/(png|jpeg|webp|gif)$/.test(mimeType) ? mimeType : 'image/png';
-
-    const catalogIndex = catalog.map((d) => `${d.id}: ${d.name} (${d.tkpiCode})`).join('\n');
-    const prompt = [
-      'Identify the Indonesian food or beverage in this photo using Kemenkes RI TKPI standards, KMK 301/2026 Nutri Level (GGL), Isi Piringku, and Indonesia ESG (CO2e, water footprint, FLW waste risk).',
-      userHint ? `User hint: "${userHint}".` : '',
-      'Pick the closest catalog ID if it matches one of the 43 TKPI dishes below, otherwise set matchedCatalogId to "custom" and provide full accurate TKPI estimates.',
-      catalogIndex,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    const raster = await ensureRasterBase64(imageDataUrl, mimeType);
+    const prompt = buildNutritionVisionPrompt(userHint, catalog);
 
     const response = await ai.interactions.create({
       model: 'gemini-4-hydrogen',
       input: [
         { type: 'text', text: prompt },
-        { type: 'image', data: base64Data, mime_type: validMime },
+        { type: 'image', data: raster.base64Data, mime_type: raster.mimeType },
       ],
       response_format: {
         type: 'text',
@@ -344,70 +560,19 @@ export async function analyzeImageWithGemini(
       },
     });
 
-    const rawText = response?.output_text || '';
-    const parsed = JSON.parse(rawText);
-    const catalogMatch = catalog.find((item) => item.id === parsed.matchedCatalogId);
-
-    const isEn = lang === 'en';
-    const primaryDish = catalogMatch || {
-      id: `ai-custom-${Date.now()}`,
-      tkpiCode: 'TKPI-AI',
-      tkpiGroup: 'A',
-      region: 'Indonesia',
-      name: parsed.dishNameId || 'Hidangan Terdeteksi AI',
-      nameEn: parsed.dishNameEn || parsed.dishNameId || 'AI Detected Dish',
-      subtitle: parsed.subtitleId || 'Estimasi otomatis berbasis AI & TKPI',
-      subtitleEn: parsed.subtitleEn || 'AI & TKPI visual estimate',
-      emoji: '🍽️',
-      category: 'AI Scan',
-      basePrice: 16000,
-      basePriceMinor: 16000,
-      currencyCode: 'IDR',
-      priceYear: 2026,
-      servingGrams: Math.round(parsed.estimatedGrams || 300),
-      servingLabel: `1 porsi (${Math.round(parsed.estimatedGrams || 300)} g)`,
-      servingLabelEn: `1 serving (${Math.round(parsed.estimatedGrams || 300)} g)`,
-      caloriesKcal: Math.round(parsed.caloriesKcal || 420),
-      proteinG: Number(parsed.proteinG || 16),
-      carbsG: Number(parsed.carbsG || 52),
-      fatG: Number(parsed.fatG || 12),
-      saturatedFatG: Number(parsed.saturatedFatG || 3.5),
-      fiberG: Number(parsed.fiberG || 5),
-      sugarG: Number(parsed.sugarG || 5),
-      sodiumMg: Math.round(parsed.sodiumMg || 480),
-      calciumMg: Math.round(parsed.calciumMg || 95),
-      ironMg: Number(parsed.ironMg || 2.8),
-      vitaminCMg: Math.round(parsed.vitaminCMg || 16),
-      isiPiringku: { pokok: 34, sayur: 30, lauk: 26, buah: 10 },
-      co2eKg: Number(parsed.co2eKg || 0.65),
-      waterFootprintL: Math.round(parsed.waterFootprintL || 360),
-      flwRiskPct: Math.round(parsed.flwRiskPct || 10),
-      plantProteinRatio: Math.round(parsed.plantProteinRatio || 60),
-      localFarmerPct: Math.round(parsed.localFarmerPct || 90),
-      circularPackagingScore: 78,
-      traceabilityScore: 84,
-      traceabilityTags: ['Deteksi Gemini 4 Vision', 'Estimasi TKPI'],
-      traceabilityTagsEn: ['Gemini 4 Vision', 'TKPI Estimate'],
-      recommendation: parsed.tipId || 'Lengkapi dengan setengah piring sayur-buah dan air putih.',
-      recommendationEn: parsed.tipEn || 'Pair with vegetables, fresh fruit, and plain water.',
-    };
-
-    const localFallback = await analyzeImageOnDevice(imageDataUrl, '', userHint, catalog, lang, primaryDish.id);
-    return {
+    const parsed = parseJsonPayload(response?.output_text || '');
+    return mapParsedAiPayloadToScanResult({
       engine: 'gemini',
-      confidence: Math.max(50, Math.min(99, Math.round(parsed.confidence || 92))),
-      detectedCues: isEn
-        ? parsed.cuesEn || localFallback.detectedCues
-        : parsed.cuesId || localFallback.detectedCues,
-      primaryDish,
-      topMatches: [
-        { dish: primaryDish, confidence: Math.round(parsed.confidence || 92) },
-        ...localFallback.topMatches.filter((m) => m.dish.id !== primaryDish.id).slice(0, 2),
-      ],
-      estimatedGrams: Math.round(parsed.estimatedGrams || primaryDish.servingGrams || 300),
-    };
+      parsed,
+      imageDataUrl,
+      userHint,
+      catalog,
+      lang,
+      engineTagId: 'Deteksi Gemini 4 Vision',
+      engineTagEn: 'Gemini 4 Vision',
+    });
   } catch (err) {
-    const fallback = await analyzeImageOnDevice(imageDataUrl, '', userHint, catalog, lang);
+    const fallback = await analyzeImageOnDevice(imageDataUrl, '', userHint, catalog, lang, sampleId);
     return {
       ...fallback,
       fallbackReason: err?.message || 'API unavailable',

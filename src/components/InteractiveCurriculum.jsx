@@ -38,6 +38,7 @@ export default function InteractiveCurriculum({
   dailyTotals = {},
   habits = [],
   menuList = [],
+  cloudEducation = [],
   esgAuditLoggedCount = 0,
   completedModules = [],
   activeChallenges = [],
@@ -455,7 +456,7 @@ export default function InteractiveCurriculum({
           <div>
             <span className="m-chip lilac">
               <Award size={12} aria-hidden="true" />
-              {cu.activeChallengesCount || `${activeChallengeModules.length}/${CURRICULUM_MODULES.length}`}
+              {activeChallengeModules.length}/{CURRICULUM_MODULES.length}
             </span>
             <h3 className="m-title-sm" style={{ marginTop: '0.28rem' }}>{cu.activeListTitle}</h3>
           </div>
@@ -668,6 +669,36 @@ export default function InteractiveCurriculum({
               </div>
             </div>
           </details>
+          {cloudEducation.length > 0 && (
+            <details className="m-details">
+              <summary>{cu.cloudRefTitle}</summary>
+              <div className="m-details-body stack-gap" style={{ gap: '0.45rem' }}>
+                {cloudEducation.map((docItem, idx) => (
+                  <div
+                    key={docItem.id || `cloud-edu-${idx}`}
+                    style={{
+                      paddingBottom: idx < cloudEducation.length - 1 ? '0.4rem' : 0,
+                      borderBottom: idx < cloudEducation.length - 1 ? '1px solid var(--line)' : 'none',
+                    }}
+                  >
+                    <div className="m-row-between" style={{ gap: '0.4rem', flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: '0.84rem' }}>{docItem.title}</strong>
+                      {(docItem.category || docItem.topic || docItem.pillar) && (
+                        <span className="m-chip mint">
+                          {docItem.category || docItem.topic || docItem.pillar}
+                        </span>
+                      )}
+                    </div>
+                    {(docItem.summary || docItem.content || docItem.body) && (
+                      <p className="m-muted" style={{ marginTop: '0.2rem', fontSize: '0.8rem' }}>
+                        {docItem.summary || docItem.content || docItem.body}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
         </div>
 
         <div className="m-row-wrap" style={{ marginTop: '0.6rem' }}>

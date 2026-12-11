@@ -19,24 +19,22 @@ import {
   UtensilsCrossed,
   X,
 } from 'lucide-react';
+import { initOptionalAppCheck } from './firebaseClient';
 import {
-  createUserWithEmailAndPassword,
-  onAuthStateChanged,
-  signInWithEmailAndPassword,
-  signOut as firebaseSignOut,
-  updateProfile,
-} from 'firebase/auth';
-import {
-  collection,
-  doc,
-  onSnapshot,
-  orderBy,
-  query,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-} from 'firebase/firestore';
-import { auth, db } from './firebaseClient';
+  fetchCatalogViaPipeline,
+  fetchPublishedEducationViaPipeline,
+  formatFirebaseAuthError,
+  recordMealLogTransaction,
+  saveUserProfileToFirestore,
+  signInWithEmail,
+  signInWithGoogle,
+  signOutUser,
+  signUpWithEmail,
+  subscribeAuthState,
+  subscribeCatalog,
+  subscribeTodayMealLogs,
+  subscribeUserProfile,
+} from './services/firebaseService';
 import { t } from './data/i18n';
 import { TKPI_GROUPS, indonesianMenuCatalog } from './data/foodCatalog';
 import {
@@ -294,9 +292,16 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const [firebaseStatus, setFirebaseStatus] = useState('connecting');
+  const [cloudJournal, setCloudJournal] = useState([]);
+  const [cloudEducation, setCloudEducation] = useState([]);
+
   useEffect(() => {
-    const unsub = onAuthStateChanged(
-      auth,
+    initOptionalAppCheck();
+  }, []);
+
+  useEffect(() => {
+    const unsub = subscribeAuthState(
       (user) => setAuthUser(user),
       () => setAuthUser(null)
     );
@@ -307,28 +312,89 @@ export default function App() {
     if (!authUser) {
       setCatalogRaw(indonesianMenuCatalog);
       setCatalogStatus('local');
+      setCloudJournal([]);
+      setCloudEducation([]);
+      setFirebaseStatus('offline');
       return undefined;
     }
-    const q = query(collection(db, 'food_catalog'), orderBy('nutrition_score', 'desc'));
-    return onSnapshot(
-      q,
-      (snap) => {
-        if (snap.empty) {
+
+    let active = true;
+    setFirebaseStatus('connecting');
+
+    const mergeRemoteCatalog = (remoteRows) => {
+      const mapped = remoteRows.map((row) => mapFirestoreCatalogRow(row.id, row));
+      const remoteIds = new Set(mapped.map((r) => r.id));
+      const remainingLocal = indonesianMenuCatalog.filter((item) => !remoteIds.has(item.id));
+      return [...mapped, ...remainingLocal];
+    };
+
+    fetchCatalogViaPipeline().then((pipelineRows) => {
+      if (!active || !Array.isArray(pipelineRows) || !pipelineRows.length) return;
+      setCatalogRaw(mergeRemoteCatalog(pipelineRows));
+      setCatalogStatus('firestore');
+      setFirebaseStatus('live');
+    });
+
+    fetchPublishedEducationViaPipeline().then((eduRows) => {
+      if (!active) return;
+      setCloudEducation(Array.isArray(eduRows) ? eduRows : []);
+    });
+
+    const unsubCatalog = subscribeCatalog(
+      ({ rows, status }) => {
+        if (!active) return;
+        if (!rows.length) {
           setCatalogRaw(indonesianMenuCatalog);
           setCatalogStatus('local');
-        } else {
-          const remoteRows = snap.docs.map((d) => mapFirestoreCatalogRow(d.id, d.data()));
-          const remoteIds = new Set(remoteRows.map((r) => r.id));
-          const remainingLocal = indonesianMenuCatalog.filter((item) => !remoteIds.has(item.id));
-          setCatalogRaw([...remoteRows, ...remainingLocal]);
-          setCatalogStatus('firestore');
+          setFirebaseStatus('live');
+          return;
         }
+        setCatalogRaw(mergeRemoteCatalog(rows));
+        setCatalogStatus(status);
+        setFirebaseStatus(status === 'cached' ? 'offline' : 'live');
       },
       () => {
+        if (!active) return;
         setCatalogRaw(indonesianMenuCatalog);
         setCatalogStatus('local');
+        setFirebaseStatus('offline');
       }
     );
+
+    const unsubProfile = subscribeUserProfile(
+      authUser.uid,
+      authUser.displayName || 'Sahabat Nutrio',
+      (cloudProf) => {
+        if (!active) return;
+        setProfile((prev) => ({
+          ...prev,
+          full_name: cloudProf.full_name || prev.full_name,
+          university: cloudProf.university ?? prev.university,
+          faculty: cloudProf.faculty ?? prev.faculty,
+          semester: cloudProf.semester ?? prev.semester,
+        }));
+      },
+      () => {}
+    );
+
+    const unsubLogs = subscribeTodayMealLogs(
+      authUser.uid,
+      (logs) => {
+        if (!active) return;
+        setCloudJournal(logs);
+      },
+      () => {
+        if (!active) return;
+        setCloudJournal([]);
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubCatalog?.();
+      unsubProfile?.();
+      unsubLogs?.();
+    };
   }, [authUser]);
 
   const menuList = useMemo(() => catalogRaw.map((row) => enrichMenu(row, lang)), [catalogRaw, lang]);
@@ -363,21 +429,59 @@ export default function App() {
     [profile.weightKg, profile.heightCm, lang]
   );
 
+  const mergedJournal = useMemo(() => {
+    const mappedCloud = cloudJournal.map((log) => {
+      const matched = menuList.find((m) => m.id === log.food_id);
+      const servings = Number(log.servings || 1);
+      return {
+        logId: `cloud-${log.logId}`,
+        cloudDocId: log.logId,
+        foodId: log.food_id,
+        name: log.food_name || matched?.name || log.food_id,
+        nameEn: matched?.nameEn || log.food_name || log.food_id,
+        emoji: matched?.emoji || '🥗',
+        servings,
+        caloriesKcal: Math.round(Number(log.calories_kcal ?? (matched?.caloriesKcal || 400) * servings)),
+        proteinG: Number(Number(log.protein_g ?? (matched?.proteinG || 15) * servings).toFixed(1)),
+        fiberG: Number(Number(log.fiber_g ?? (matched?.fiberG || 4) * servings).toFixed(1)),
+        sugarG: Number(((matched?.sugarG ?? 4) * servings).toFixed(1)),
+        sodiumMg: Math.round((matched?.sodiumMg ?? 450) * servings),
+        fatG: Number(((matched?.fatG ?? 10) * servings).toFixed(1)),
+        co2eKg: Number(((matched?.co2eKg ?? 0.6) * servings).toFixed(2)),
+        waterFootprintL: Math.round((matched?.waterFootprintL ?? 180) * servings),
+        esgScore: matched?.esg?.compositeScore ?? 78,
+        nutriGrade: matched?.nutriLevel?.grade || 'B',
+        tkbiCode: matched?.esg?.tkbi?.code || 'Sandi 2',
+        amountMinor: Number(log.amount_minor ?? (matched?.basePriceMinor || 0) * servings),
+        currencyCode: log.currency_code || matched?.currencyCode || 'IDR',
+        photoUrl: '',
+        source: 'cloud',
+      };
+    });
+
+    const localOnly = localJournal.map((entry) => ({
+      ...entry,
+      source: entry.source || 'local',
+    }));
+
+    return [...mappedCloud, ...localOnly];
+  }, [cloudJournal, localJournal, menuList]);
+
   const dailyTotals = useMemo(() => {
-    const caloriesKcal = localJournal.reduce((s, e) => s + Number(e.caloriesKcal || 0), 0);
-    const proteinG = Number(localJournal.reduce((s, e) => s + Number(e.proteinG || 0), 0).toFixed(1));
-    const fiberG = Number(localJournal.reduce((s, e) => s + Number(e.fiberG || 0), 0).toFixed(1));
-    const sugarG = Number(localJournal.reduce((s, e) => s + Number(e.sugarG || 0), 0).toFixed(1));
-    const sodiumMg = Math.round(localJournal.reduce((s, e) => s + Number(e.sodiumMg || 0), 0));
-    const fatG = Number(localJournal.reduce((s, e) => s + Number(e.fatG || 0), 0).toFixed(1));
-    const co2eKg = Number(localJournal.reduce((s, e) => s + Number(e.co2eKg || 0), 0).toFixed(2));
-    const waterFootprintL = Math.round(localJournal.reduce((s, e) => s + Number(e.waterFootprintL || 0), 0));
-    const totalSpend = localJournal.reduce((s, e) => s + Number(e.amountMinor || 0), 0);
-    const avgEsg = localJournal.length
-      ? Math.round(localJournal.reduce((s, e) => s + Number(e.esgScore || 0), 0) / localJournal.length)
+    const caloriesKcal = mergedJournal.reduce((s, e) => s + Number(e.caloriesKcal || 0), 0);
+    const proteinG = Number(mergedJournal.reduce((s, e) => s + Number(e.proteinG || 0), 0).toFixed(1));
+    const fiberG = Number(mergedJournal.reduce((s, e) => s + Number(e.fiberG || 0), 0).toFixed(1));
+    const sugarG = Number(mergedJournal.reduce((s, e) => s + Number(e.sugarG || 0), 0).toFixed(1));
+    const sodiumMg = Math.round(mergedJournal.reduce((s, e) => s + Number(e.sodiumMg || 0), 0));
+    const fatG = Number(mergedJournal.reduce((s, e) => s + Number(e.fatG || 0), 0).toFixed(1));
+    const co2eKg = Number(mergedJournal.reduce((s, e) => s + Number(e.co2eKg || 0), 0).toFixed(2));
+    const waterFootprintL = Math.round(mergedJournal.reduce((s, e) => s + Number(e.waterFootprintL || 0), 0));
+    const totalSpend = mergedJournal.reduce((s, e) => s + Number(e.amountMinor || 0), 0);
+    const avgEsg = mergedJournal.length
+      ? Math.round(mergedJournal.reduce((s, e) => s + Number(e.esgScore || 0), 0) / mergedJournal.length)
       : 0;
     return {
-      count: Number(localJournal.reduce((s, e) => s + Number(e.servings || 1), 0).toFixed(1)),
+      count: Number(mergedJournal.reduce((s, e) => s + Number(e.servings || 1), 0).toFixed(1)),
       caloriesKcal,
       proteinG,
       fiberG,
@@ -392,7 +496,7 @@ export default function App() {
       sodiumPct: Math.round((sodiumMg / GGL_DAILY_LIMITS.sodiumMg) * 100),
       fatPct: Math.round((fatG / GGL_DAILY_LIMITS.fatG) * 100),
     };
-  }, [localJournal]);
+  }, [mergedJournal]);
 
   const filteredMenus = useMemo(() => {
     const q = searchText.trim().toLowerCase();
@@ -438,34 +542,17 @@ export default function App() {
       amountMinor: esgData.totals.priceIdr,
       currencyCode: item.currencyCode || 'IDR',
       photoUrl: photoUrl || '',
+      source: 'local',
     };
 
     setLocalJournal((prev) => [newEntry, ...prev]);
 
-    if (authUser && catalogStatus === 'firestore' && Number.isInteger(servings)) {
+    if (authUser && Number.isInteger(servings) && servings >= 1 && servings <= 10) {
       try {
-        const foodRef = doc(db, 'food_catalog', item.id);
-        const logRef = doc(collection(db, 'users', authUser.uid, 'meal_logs'));
-        const dayId = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
-        await runTransaction(db, async (tx) => {
-          const snap = await tx.get(foodRef);
-          if (!snap.exists()) return;
-          const food = snap.data();
-          const unitPriceMinor = Number(food.base_price_minor ?? food.base_price ?? 0);
-          tx.set(logRef, {
-            food_id: item.id,
-            food_name: String(food.name || item.name).slice(0, 150),
-            servings,
-            calories_kcal: Number(food.calories_kcal || 0) * servings,
-            protein_g: Number(food.protein_g || 0) * servings,
-            fiber_g: Number(food.fiber_g || 0) * servings,
-            unit_price_minor: unitPriceMinor,
-            amount_minor: unitPriceMinor * servings,
-            currency_code: food.currency_code || 'IDR',
-            day_id: dayId,
-            created_at: serverTimestamp(),
-          });
-        });
+        const res = await recordMealLogTransaction(authUser.uid, item.id, servings);
+        if (res?.synced) {
+          setLocalJournal((prev) => prev.filter((e) => e.logId !== newEntry.logId));
+        }
       } catch {
         // Local log still succeeded
       }
@@ -532,7 +619,7 @@ export default function App() {
       CURRICULUM_MODULES.filter((m) => curriculumState.activeChallenges.includes(m.id)).map((mod) => ({
         mod,
         progress: evaluateChallengeProgress(mod, {
-          journal: localJournal,
+          journal: mergedJournal,
           dailyTotals,
           habits,
           menuList,
@@ -541,7 +628,7 @@ export default function App() {
           lang,
         }),
       })),
-    [curriculumState, localJournal, dailyTotals, habits, menuList, lang]
+    [curriculumState, mergedJournal, dailyTotals, habits, menuList, lang]
   );
 
   const handleAuthSubmit = async (e) => {
@@ -555,22 +642,32 @@ export default function App() {
           setIsAuthenticating(false);
           return;
         }
-        const cred = await createUserWithEmailAndPassword(auth, authEmail.trim(), authPassword);
-        await updateProfile(cred.user, { displayName: authName.trim() });
-        await setDoc(doc(db, 'profiles', cred.user.uid), {
-          full_name: authName.trim(),
-          university: '',
-          faculty: '',
-          semester: null,
-        });
+        const res = await signUpWithEmail(authName, authEmail, authPassword);
         setProfile((prev) => ({ ...prev, full_name: authName.trim() }));
+        if (res?.profileWarning) {
+          notify(isEn ? 'Account created; profile will sync once online.' : 'Akun dibuat; profil akan tersinkron saat online.');
+        }
       } else {
-        await signInWithEmailAndPassword(auth, authEmail.trim(), authPassword);
+        await signInWithEmail(authEmail, authPassword);
       }
       setShowAuthModal(false);
       setAuthPassword('');
     } catch (err) {
-      setAuthError(err.message || (isEn ? 'Unable to sign in right now.' : 'Gagal masuk ke Firebase.'));
+      setAuthError(formatFirebaseAuthError(err, lang));
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setAuthError('');
+    setIsAuthenticating(true);
+    try {
+      await signInWithGoogle();
+      setShowAuthModal(false);
+      setAuthPassword('');
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err, lang));
     } finally {
       setIsAuthenticating(false);
     }
@@ -580,18 +677,11 @@ export default function App() {
     e.preventDefault();
     if (authUser) {
       try {
-        await setDoc(
-          doc(db, 'profiles', authUser.uid),
-          {
-            full_name: profile.full_name || 'Sahabat Nutrio',
-            university: profile.university || '',
-            faculty: profile.faculty || '',
-            semester: null,
-          },
-          { merge: true }
-        );
-      } catch {
-        // ignore
+        const saved = await saveUserProfileToFirestore(authUser.uid, profile);
+        setProfile((prev) => ({ ...prev, ...saved }));
+      } catch (err) {
+        notify(formatFirebaseAuthError(err, lang));
+        return;
       }
     }
     setProfileToast(ui.learn.profSavedToast);
@@ -678,7 +768,7 @@ export default function App() {
               <button
                 type="button"
                 className="icon-pill-btn live"
-                onClick={() => firebaseSignOut(auth)}
+                onClick={() => signOutUser().catch(() => {})}
                 aria-label={ui.auth.signOut}
               >
                 <CircleDot size={12} aria-hidden="true" />
@@ -866,7 +956,17 @@ export default function App() {
               <section className="m-card" aria-labelledby="journal-list-title">
                 <div className="m-card-head" style={{ marginBottom: '0.5rem' }}>
                   <div>
-                    <h3 id="journal-list-title" className="m-title-sm">{ui.home.journalTitle}</h3>
+                    <div className="m-row-wrap" style={{ alignItems: 'center', gap: '0.35rem' }}>
+                      <h3 id="journal-list-title" className="m-title-sm">{ui.home.journalTitle}</h3>
+                      {authUser && (
+                        <span
+                          className={`m-chip ${firebaseStatus === 'offline' ? 'butter' : 'mint'}`}
+                          style={{ fontSize: '0.68rem' }}
+                        >
+                          {firebaseStatus === 'offline' ? ui.home.syncStatusOffline : ui.home.syncStatusLive}
+                        </span>
+                      )}
+                    </div>
                     <p className="m-muted" style={{ fontSize: '0.74rem' }}>
                       {dailyTotals.waterFootprintL} L {ui.home.waterLabel.toLowerCase()} · {formatIDR(dailyTotals.totalSpend)}
                     </p>
@@ -883,9 +983,9 @@ export default function App() {
                   )}
                 </div>
 
-                {localJournal.length > 0 ? (
+                {mergedJournal.length > 0 ? (
                   <div className="journal-list">
-                    {localJournal.map((entry) => (
+                    {mergedJournal.map((entry) => (
                       <div key={entry.logId} className="journal-item-row">
                         {entry.photoUrl ? (
                           <img src={entry.photoUrl} alt={entry.name} className="journal-thumb" width={38} height={38} />
@@ -908,14 +1008,21 @@ export default function App() {
                             </span>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          className="journal-del-btn"
-                          aria-label={`${isEn ? 'Remove' : 'Hapus'} ${entry.name}`}
-                          onClick={() => removeJournalEntry(entry.logId)}
-                        >
-                          <X size={14} aria-hidden="true" />
-                        </button>
+                        {entry.source === 'cloud' ? (
+                          <span className="m-chip mint" style={{ fontSize: '0.68rem', flexShrink: 0 }}>
+                            <Cloud size={11} aria-hidden="true" />
+                            <span>{ui.home.cloudLockedBadge}</span>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="journal-del-btn"
+                            aria-label={`${isEn ? 'Remove' : 'Hapus'} ${entry.name}`}
+                            onClick={() => removeJournalEntry(entry.logId)}
+                          >
+                            <X size={14} aria-hidden="true" />
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -1351,10 +1458,11 @@ export default function App() {
                 <InteractiveCurriculum
                   lang={lang}
                   profileName={displayName}
-                  journal={localJournal}
+                  journal={mergedJournal}
                   dailyTotals={dailyTotals}
                   habits={habits}
                   menuList={menuList}
+                  cloudEducation={cloudEducation}
                   esgAuditLoggedCount={curriculumState.esgAuditLoggedCount || 0}
                   completedModules={curriculumState.completedModules || []}
                   activeChallenges={curriculumState.activeChallenges || []}
@@ -1801,6 +1909,37 @@ export default function App() {
                   <span>{isAuthenticating ? ui.auth.processing : authMode === 'signup' ? ui.auth.submitSignup : ui.auth.submitLogin}</span>
                 </button>
               </form>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.5rem',
+                  margin: '0.65rem 0',
+                  color: 'var(--muted)',
+                  fontSize: '0.75rem',
+                }}
+              >
+                <span style={{ flex: 1, height: '1px', background: 'var(--line)' }} />
+                <span>{ui.auth.orDivider}</span>
+                <span style={{ flex: 1, height: '1px', background: 'var(--line)' }} />
+              </div>
+
+              <button
+                type="button"
+                className="c-btn c-btn-soft"
+                style={{ width: '100%' }}
+                disabled={isAuthenticating}
+                onClick={handleGoogleSignIn}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#EA4335"
+                    d="M12 10.2v3.9h5.4c-.2 1.3-1.5 3.8-5.4 3.8-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.7 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.9 9.1-9.3 0-.6-.1-1.1-.2-1.6H12z"
+                  />
+                </svg>
+                <span>{ui.auth.googleBtn}</span>
+              </button>
             </div>
           </div>
         )}

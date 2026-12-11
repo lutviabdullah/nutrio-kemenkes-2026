@@ -3,14 +3,33 @@
     {
       "collectionGroup": "education",
       "queryScope": "COLLECTION",
+      "density": "SPARSE_ANY",
       "fields": [
         { "fieldPath": "is_published", "order": "ASCENDING" },
         { "fieldPath": "sort_order", "order": "ASCENDING" }
       ]
     },
     {
+      "collectionGroup": "food_catalog",
+      "queryScope": "COLLECTION",
+      "density": "SPARSE_ANY",
+      "fields": [
+        { "fieldPath": "nutrition_score", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "meal_logs",
+      "queryScope": "COLLECTION",
+      "density": "SPARSE_ANY",
+      "fields": [
+        { "fieldPath": "day_id", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "nutrition_menu_views",
       "queryScope": "COLLECTION",
+      "density": "SPARSE_ANY",
       "fields": [
         { "fieldPath": "is_published", "order": "ASCENDING" },
         { "fieldPath": "nutrition_score", "order": "DESCENDING" }
@@ -19,6 +38,7 @@
     {
       "collectionGroup": "nutrition_menu_views",
       "queryScope": "COLLECTION",
+      "density": "SPARSE_ANY",
       "fields": [
         { "fieldPath": "is_published", "order": "ASCENDING" },
         { "fieldPath": "category_name", "order": "ASCENDING" },
