@@ -7,7 +7,7 @@ import {
 } from 'firebase/firestore';
 
 const firebaseConfig = {
-  apiKey: 'AIzaSyDmupQfSoIzFv2MDZyQgUNX_GSYfJcZeCo',
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
   authDomain: 'nutrioproject.firebaseapp.com',
   projectId: 'nutrioproject',
   storageBucket: 'nutrioproject.firebasestorage.app',
