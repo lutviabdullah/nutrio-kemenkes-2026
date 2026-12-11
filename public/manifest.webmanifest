@@ -1,0 +1,17 @@
+{
+  "name": "Nutrio · Gizi Kemenkes 2026 & ESG Indonesia",
+  "short_name": "Nutrio",
+  "description": "Mobile nutrition and Indonesia ESG companion aligned with Kemenkes 2026, TKPI, and OJK TKBI v3.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#faf9f5",
+  "theme_color": "#e3f5eb",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='48' fill='%231E8E5A'/%3E%3Cpath d='M54 126c3-42 33-72 84-72-3 48-30 78-78 78-3 0-6-3-6-6z' fill='%23E3F5EB'/%3E%3Cpath d='M66 132c18-24 39-42 66-54' stroke='%23125336' stroke-width='10' stroke-linecap='round' fill='none'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
