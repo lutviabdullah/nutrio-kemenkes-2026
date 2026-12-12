@@ -21,7 +21,13 @@ import {
   setDoc,
   where,
 } from 'firebase/firestore';
-import { auth, db } from '../firebaseClient.js';
+import { auth, db, isFirebaseConfigured } from '../firebaseClient.js';
+
+function createUnconfiguredError() {
+  const err = new Error('Firebase is not configured. Set VITE_FIREBASE_API_KEY in .env.local.');
+  err.code = 'auth/not-configured';
+  return err;
+}
 
 export function getJakartaDayId(date = new Date()) {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -89,6 +95,9 @@ export function formatFirebaseAuthError(error, lang = 'id') {
     'auth/network-request-failed': isEn
       ? 'Network unavailable. Core Nutrio features remain usable offline.'
       : 'Koneksi internet tidak tersedia. Fitur utama Nutrio tetap berjalan luring.',
+    'auth/not-configured': isEn
+      ? 'Firebase API key is not configured yet. Add VITE_FIREBASE_API_KEY to your .env.local file.'
+      : 'API key Firebase belum dikonfigurasi. Tambahkan VITE_FIREBASE_API_KEY di file .env.local.',
   };
   if (map[code]) return map[code];
   return error?.message || (isEn ? 'Unable to reach Firebase right now.' : 'Gagal terhubung ke Firebase.');
@@ -96,6 +105,7 @@ export function formatFirebaseAuthError(error, lang = 'id') {
 
 // Firestore Enterprise Pipelines (firebase/firestore/pipelines)
 export async function fetchCatalogViaPipeline() {
+  if (!db || !isFirebaseConfigured) return null;
   try {
     const { execute, field } = await import('firebase/firestore/pipelines');
     const snapshot = await execute(
@@ -111,6 +121,7 @@ export async function fetchCatalogViaPipeline() {
 }
 
 export async function fetchPublishedEducationViaPipeline() {
+  if (!db || !isFirebaseConfigured) return null;
   try {
     const { execute, field } = await import('firebase/firestore/pipelines');
     const snapshot = await execute(
@@ -131,10 +142,20 @@ export async function fetchPublishedEducationViaPipeline() {
 
 // Standard Real-Time Subscriptions (required for live UI updates & persistent IndexedDB offline cache)
 export function subscribeAuthState(onChange, onError) {
+  if (!auth || !isFirebaseConfigured) {
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled && typeof onChange === 'function') onChange(null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }
   return onAuthStateChanged(auth, onChange, onError);
 }
 
 export function subscribeCatalog(onUpdate, onError) {
+  if (!db || !isFirebaseConfigured) return () => {};
   const catalogQuery = query(collection(db, 'food_catalog'), orderBy('nutrition_score', 'desc'));
   return onSnapshot(
     catalogQuery,
@@ -155,6 +176,7 @@ export function subscribeCatalog(onUpdate, onError) {
 }
 
 export function subscribeUserProfile(uid, fallbackName, onUpdate, onError) {
+  if (!db || !isFirebaseConfigured) return () => {};
   return onSnapshot(
     doc(db, 'profiles', uid),
     (snapshot) => {
@@ -166,6 +188,7 @@ export function subscribeUserProfile(uid, fallbackName, onUpdate, onError) {
 }
 
 export function subscribeTodayMealLogs(uid, onUpdate, onError) {
+  if (!db || !isFirebaseConfigured) return () => {};
   const dayId = getJakartaDayId();
   const logsQuery = query(collection(db, 'users', uid, 'meal_logs'), where('day_id', '==', dayId));
   return onSnapshot(
@@ -184,7 +207,8 @@ export function subscribeTodayMealLogs(uid, onUpdate, onError) {
   );
 }
 
-export async function saveUserProfileToFirestore(uid, profile, currentAuthUser = auth.currentUser) {
+export async function saveUserProfileToFirestore(uid, profile, currentAuthUser = auth?.currentUser) {
+  if (!db || !isFirebaseConfigured) throw createUnconfiguredError();
   const payload = sanitizeProfilePayload(profile, currentAuthUser?.displayName || 'Sahabat Nutrio');
   await setDoc(doc(db, 'profiles', uid), payload);
   if (currentAuthUser && currentAuthUser.displayName !== payload.full_name) {
@@ -194,6 +218,9 @@ export async function saveUserProfileToFirestore(uid, profile, currentAuthUser =
 }
 
 export async function recordMealLogTransaction(uid, itemId, servings = 1) {
+  if (!db || !isFirebaseConfigured) {
+    return { synced: false, reason: 'firebase-not-configured' };
+  }
   const safeServings = Number(servings);
   if (!uid || !itemId || !Number.isInteger(safeServings) || safeServings < 1 || safeServings > 10) {
     return { synced: false, reason: 'local-only-fraction' };
@@ -246,10 +273,12 @@ export async function recordMealLogTransaction(uid, itemId, servings = 1) {
 }
 
 export async function signInWithEmail(email, password) {
+  if (!auth || !isFirebaseConfigured) throw createUnconfiguredError();
   return signInWithEmailAndPassword(auth, email.trim(), password);
 }
 
 export async function signUpWithEmail(fullName, email, password) {
+  if (!auth || !isFirebaseConfigured) throw createUnconfiguredError();
   const sanitized = sanitizeProfilePayload({ full_name: fullName });
   const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
   await updateProfile(cred.user, { displayName: sanitized.full_name });
@@ -262,6 +291,7 @@ export async function signUpWithEmail(fullName, email, password) {
 }
 
 export async function signInWithGoogle() {
+  if (!auth || !isFirebaseConfigured) throw createUnconfiguredError();
   const provider = new GoogleAuthProvider();
   const cred = await signInWithPopup(auth, provider);
   try {
@@ -277,5 +307,6 @@ export async function signInWithGoogle() {
 }
 
 export async function signOutUser() {
+  if (!auth || !isFirebaseConfigured) return undefined;
   return firebaseSignOut(auth);
 }
