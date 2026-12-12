@@ -11,24 +11,31 @@ import {
 const env = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {};
 
 export const firebaseConfig = {
-  apiKey: env.VITE_FIREBASE_API_KEY || 'AIzaSyDmupQfSoIzFv2MDZyQgUNX_GSYfJcZeCo',
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || 'nutrioproject.firebaseapp.com',
-  projectId: env.VITE_FIREBASE_PROJECT_ID || 'nutrioproject',
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || 'nutrioproject.firebasestorage.app',
-  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || '192994596011',
-  appId: env.VITE_FIREBASE_APP_ID || '1:192994596011:web:7548e7e2ba003316ee53ee',
+  apiKey: (env.VITE_FIREBASE_API_KEY || '').trim(),
+  authDomain: (env.VITE_FIREBASE_AUTH_DOMAIN || 'nutrioproject.firebaseapp.com').trim(),
+  projectId: (env.VITE_FIREBASE_PROJECT_ID || 'nutrioproject').trim(),
+  storageBucket: (env.VITE_FIREBASE_STORAGE_BUCKET || 'nutrioproject.firebasestorage.app').trim(),
+  messagingSenderId: (env.VITE_FIREBASE_MESSAGING_SENDER_ID || '192994596011').trim(),
+  appId: (env.VITE_FIREBASE_APP_ID || '1:192994596011:web:7548e7e2ba003316ee53ee').trim(),
 };
+
+export const isFirebaseConfigured = Boolean(firebaseConfig.apiKey);
 
 export const FIRESTORE_DATABASE_ID = env.VITE_FIREBASE_DATABASE_ID || 'nutrio';
 export const FIREBASE_AI_DEFAULT_MODEL = env.VITE_FIREBASE_AI_MODEL || 'gemini-4-hydrogen';
 
-export const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
-export const auth = getAuth(app);
+function initFirebaseSafely() {
+  if (!isFirebaseConfigured) {
+    return { app: null, auth: null, db: null };
+  }
 
-function initFirestoreSafely() {
+  const appInstance = getApps().length ? getApp() : initializeApp(firebaseConfig);
+  const authInstance = getAuth(appInstance);
+
+  let dbInstance;
   try {
-    return initializeFirestore(
-      app,
+    dbInstance = initializeFirestore(
+      appInstance,
       {
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
@@ -37,28 +44,30 @@ function initFirestoreSafely() {
       FIRESTORE_DATABASE_ID
     );
   } catch {
-    return getFirestore(app, FIRESTORE_DATABASE_ID);
+    dbInstance = getFirestore(appInstance, FIRESTORE_DATABASE_ID);
   }
+
+  if (env.VITE_FIREBASE_USE_EMULATORS === 'true' && !globalThis.__NUTRIO_EMULATORS_CONNECTED__) {
+    try {
+      connectAuthEmulator(authInstance, 'http://127.0.0.1:9099', { disableWarnings: true });
+      connectFirestoreEmulator(dbInstance, '127.0.0.1', 8080);
+      globalThis.__NUTRIO_EMULATORS_CONNECTED__ = true;
+    } catch {
+      // Emulators already attached during HMR
+    }
+  }
+
+  return { app: appInstance, auth: authInstance, db: dbInstance };
 }
 
-export const db = initFirestoreSafely();
-
-if (env.VITE_FIREBASE_USE_EMULATORS === 'true' && !globalThis.__NUTRIO_EMULATORS_CONNECTED__) {
-  try {
-    connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
-    connectFirestoreEmulator(db, '127.0.0.1', 8080);
-    globalThis.__NUTRIO_EMULATORS_CONNECTED__ = true;
-  } catch {
-    // Emulators already attached during HMR
-  }
-}
+export const { app, auth, db } = initFirebaseSafely();
 
 let appCheckInstance = null;
 let aiContextPromise = null;
 
 export async function initOptionalAppCheck() {
   const siteKey = (env.VITE_FIREBASE_APPCHECK_SITE_KEY || '').trim();
-  if (!siteKey || appCheckInstance || typeof window === 'undefined') {
+  if (!app || !siteKey || appCheckInstance || typeof window === 'undefined') {
     return appCheckInstance;
   }
   try {
@@ -77,6 +86,11 @@ export async function initOptionalAppCheck() {
 }
 
 export function getFirebaseAIContext() {
+  if (!app || !isFirebaseConfigured) {
+    return Promise.reject(
+      new Error('Firebase is not configured. Set VITE_FIREBASE_API_KEY in .env.local.')
+    );
+  }
   if (!aiContextPromise) {
     aiContextPromise = import('firebase/ai')
       .then(({ getAI, getGenerativeModel, GoogleAIBackend, Schema }) => {
